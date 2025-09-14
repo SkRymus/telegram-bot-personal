@@ -1,0 +1,174 @@
+import asyncio
+import os
+import json
+import datetime
+import pytz
+from telethon import TelegramClient, events, Button
+
+# 🔑 Tus datos de Telegram
+api_id = 27091010
+api_hash = '077a52e0898d27251740baf56058d96d'
+telefono = '+522841672271'
+
+# Carpeta para la sesión
+session_path = os.path.join(os.path.expanduser("~"), "mi_sesion")
+client = TelegramClient(session_path, api_id, api_hash)
+
+# Configuración
+config_file = os.path.join(os.path.expanduser("~"), "telegram_bot_config.json")
+config = {
+    'timezone': 'America/Mazatlan',
+    'schedules': ['11:00', '16:00', '22:00'],
+    'daily_limit': 45,
+    'active_groups': [],
+    'saved_messages': [],
+    'sent_today': 0,
+    'last_reset': str(datetime.datetime.now().date())
+}
+
+# Cargar configuración
+if os.path.exists(config_file):
+    with open(config_file, 'r') as f:
+        saved_config = json.load(f)
+        config.update(saved_config)
+
+def save_config():
+    with open(config_file, 'w') as f:
+        json.dump(config, f, indent=4, default=str)
+
+def check_daily_reset():
+    today = str(datetime.datetime.now().date())
+    if config['last_reset'] != today:
+        config['sent_today'] = 0
+        config['last_reset'] = today
+        save_config()
+
+# ============================
+# Funciones del bot
+# ============================
+
+async def get_all_chats():
+    dialogs = await client.get_dialogs()
+    groups = []
+    for dialog in dialogs:
+        if dialog.is_group or dialog.is_channel:
+            groups.append({
+                'id': dialog.id,
+                'name': dialog.name,
+                'username': getattr(dialog.entity, 'username', None),
+                'active': dialog.id in config['active_groups']
+            })
+    return groups
+
+async def send_to_active_groups(message_index):
+    check_daily_reset()
+    if config['sent_today'] >= config['daily_limit']:
+        return "❌ Límite diario alcanzado."
+
+    if message_index < 0 or message_index >= len(config['saved_messages']):
+        return "❌ Índice de mensaje inválido."
+
+    message = config['saved_messages'][message_index]
+    sent_count = 0
+    failed_count = 0
+    for group_id in config['active_groups']:
+        try:
+            await client.send_message(group_id, message)
+            sent_count += 1
+            config['sent_today'] += 1
+            await asyncio.sleep(2)
+        except:
+            failed_count += 1
+        if config['sent_today'] >= config['daily_limit']:
+            break
+
+    save_config()
+    return f"✅ Enviado a {sent_count} grupos. Fallos: {failed_count}. Hoy: {config['sent_today']}/{config['daily_limit']}"
+
+async def scan_groups():
+    # Escaneo real de grupos
+    dialogs = await client.get_dialogs()
+    new_groups = []
+    for d in dialogs:
+        if (d.is_group or d.is_channel) and d.id not in config['active_groups']:
+            new_groups.append(d.name)
+    if new_groups:
+        return f"Se encontraron {len(new_groups)} grupos nuevos:\n" + "\n".join(new_groups)
+    return "No se encontraron grupos nuevos."
+
+# ============================
+# Comandos y menú del bot
+# ============================
+
+@client.on(events.NewMessage(pattern='/start'))
+async def start(event):
+    await event.respond(
+        "Hola! Soy tu bot de Telegram personalizado.\n\n"
+        "Usa los botones para navegar.",
+        buttons=[
+            [Button.inline("📊 Estado", b'status')],
+            [Button.inline("💾 Guardar mensaje", b'save_msg')],
+            [Button.inline("📨 Enviar mensaje", b'send_msg')],
+            [Button.inline("👥 Grupos", b'groups')],
+            [Button.inline("🔍 Escanear grupos", b'scan')]
+        ]
+    )
+
+@client.on(events.CallbackQuery)
+async def callback(event):
+    data = event.data.decode('utf-8')
+
+    if data == 'status':
+        check_daily_reset()
+        now = datetime.datetime.now(pytz.timezone(config['timezone']))
+        text = f"🕒 Estado actual:\nHora local: {now}\nMensajes enviados hoy: {config['sent_today']}/{config['daily_limit']}"
+        await event.edit(text)
+
+    elif data == 'save_msg':
+        await event.edit("Envía el mensaje que deseas guardar.")
+        @client.on(events.NewMessage(from_users=event.sender_id))
+        async def guardar_msg(m_event):
+            config['saved_messages'].append(m_event.text)
+            save_config()
+            await m_event.respond(f"✅ Mensaje guardado! Total: {len(config['saved_messages'])}")
+            client.remove_event_handler(guardar_msg)  # Desactivar
+
+    elif data == 'send_msg':
+        if not config['saved_messages']:
+            await event.edit("No hay mensajes guardados.")
+            return
+        buttons = [[Button.inline(f"{i+1}. {msg[:15]}...", f'send_{i}')] for i, msg in enumerate(config['saved_messages'])]
+        await event.edit("Selecciona mensaje a enviar:", buttons=buttons)
+
+    elif data.startswith('send_'):
+        idx = int(data.split('_')[1])
+        resultado = await send_to_active_groups(idx)
+        await event.edit(resultado)
+
+    elif data == 'groups':
+        groups = await get_all_chats()
+        buttons = [[Button.inline(f"{'✓' if g['active'] else '✗'} {g['name']}", f'grp_{g["id"]}')] for g in groups]
+        buttons.append([Button.inline("Volver", b'start')])
+        await event.edit("Gestiona tus grupos:", buttons=buttons)
+
+    elif data.startswith('grp_'):
+        gid = int(data.split('_')[1])
+        if gid in config['active_groups']:
+            config['active_groups'].remove(gid)
+        else:
+            config['active_groups'].append(gid)
+        save_config()
+        await event.answer("✅ Cambiado")
+        await callback(event)  # Refrescar menú
+
+    elif data == 'scan':
+        res = await scan_groups()
+        await event.edit(res)
+
+# ============================
+# Iniciar el bot
+# ============================
+with client:
+    client.loop.run_until_complete(client.start(phone=telefono))
+    print("✅ Bot conectado")
+    client.run_until_disconnected()
